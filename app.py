@@ -1,55 +1,64 @@
 import streamlit as st
-import pickle
-import numpy as np
-from scipy.sparse import hstack, csr_matrix
-from test import handle_msg, feature_extraction, show_reasons, FEATURE_ORDER
 import joblib
-
-# load models
-
-model = joblib.load("model.joblib")
-tfidf = joblib.load("tf.joblib")
-
-
-label_map = {0: "Not Spam", 1: "Spam"}
+from scipy.sparse import hstack, csr_matrix
+from test import handle_msg
+from detector import analyze
 
 st.set_page_config(page_title="Email Scam Detector", layout="centered")
 
-st.title("📧 Email / Message Scam Detection")
-st.write("Enter a message to check whether it is **Spam or Not**")
+@st.cache_resource
+def load_models():
+    return joblib.load("model.joblib"), joblib.load("tf.joblib")
 
+model, tfidf = load_models()
+N_OLD = 5   # URL count, number count, char length, special chars, word count
+if model.n_features_in_ != len(tfidf.vocabulary_) + N_OLD:
+    st.error("model.joblib aur tf.joblib aapas mein match nahi karte.")
+    st.stop()
+
+def final_verdict(rule_verdict, spam_score):
+    if rule_verdict == "Likely Scam":
+        return "SCAM"
+    if rule_verdict == "Suspicious - verify karo":
+        # warning sign + model dono sehmat
+        return "SCAM" if spam_score is not None and spam_score >= 0.80 else "SUSPICIOUS"
+    # sirf model ke bharose par kabhi SCAM nahi
+    return "REVIEW" if spam_score is not None and spam_score >= 0.80 else "SAFE"
+
+st.title("📧 Email / Message Scam Detection")
+st.write("Enter a message to check whether it is a scam")
 user_input = st.text_area("Paste your email or message here", height=180)
 
 if st.button("Analyze Message"):
     if user_input.strip() == "":
         st.warning("Please enter some text!")
+        st.stop()
+
+    result = analyze(user_input)
+    vec = tfidf.transform([handle_msg(user_input)])
+    # koi jaana-pehchana word na ho to model score nahi dikhate
+    # 5 purane features hamesha 0, taaki link/length/numbers ka seedha asar na ho
+    features = hstack([csr_matrix((1, N_OLD)), vec]).tocsr()
+    score = float(model.predict_proba(features)[0, 1]) if vec.nnz else None
+    verdict = final_verdict(result["verdict"], score)
+
+    st.subheader("🔍 Prediction Result")
+    if verdict == "SCAM":
+        st.error("🚨 SCAM MESSAGE")
+    elif verdict == "SUSPICIOUS":
+        st.warning("⚠️ SUSPICIOUS - pehle verify karo")
+    elif verdict == "REVIEW":
+        st.info("🔎 Model ko wording spam jaisi lagi, par koi pakka warning sign nahi mila")
     else:
-        # reasons
-        reasons = show_reasons(user_input)
+        st.success("✅ No strong scam signs")
 
-        # ML pipeline
-        clean_txt = handle_msg(user_input)
-        tfidf_vec = tfidf.transform([clean_txt])
+    st.metric("ML model spam score", "N/A" if score is None else f"{score:.0%}")
 
-        feat = feature_extraction(user_input)
-        feat_array = np.array([feat[f] for f in FEATURE_ORDER]).reshape(1, -1)
-        feat_array = csr_matrix(feat_array)
+    st.subheader("🧠 Reasons")
+    for r in result["reasons"] or ["No strong scam indicators found by rule checks"]:
+        st.write("•", r)
+    if result["links"]:
+        st.table(result["links"])
 
-        final_features = hstack([feat_array, tfidf_vec])
-        pred = model.predict(final_features)[0]
-
-        st.subheader("🔍 Prediction Result")
-        if pred == 1:
-            st.error("🚨 SPAM MESSAGE")
-        else:
-            st.success("✅ NOT SPAM")
-
-        st.subheader("🧠 Reasons")
-        if reasons:
-            for r in reasons:
-                st.write("•", r)
-        else:
-            st.write("• No strong scam indicators found")
-
-        st.markdown("---")
-        st.caption("Spam Detection System | Logistic Regression + TF-IDF")
+    st.markdown("---")
+    st.caption("Logistic Regression + TF-IDF + rule-based evidence checks")
